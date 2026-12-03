@@ -234,7 +234,7 @@
 
 			vpu-devfreq {
 				compatible = "marvell,devfreq-vpu";
-				status = "disabled";
+				status = "okay";
 			};
 
 			geu: geu {
@@ -617,5 +617,15 @@
 		compatible = "pxa-tzdd";
 		status = "disabled";
 		lpm-qos = <PM_QOS_CPUIDLE_BLOCK_AXI>;
+	};
+
+	/* CPU OPP Table for frequency scaling - prevents GPU clock lookup failures */
+	cpufreq {
+		compatible = "cpu-freq-voltage-frequency";
+		voltage-microvolt-min = <975000>;
+		voltage-microvolt-max = <1425000>;
+		cpu-freq-min = <933000>;
+		cpu-freq-max = <1356000>;
+		status = "okay";
 	};
 };

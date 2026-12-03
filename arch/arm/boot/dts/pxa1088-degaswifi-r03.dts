@@ -76,7 +76,7 @@
 
 		gpu {
 			compatible = "marvell,gpu-heap";
-			gpu-size = <(64 * SZ_1M)>;
+			gpu-size = <(128 * SZ_1M)>; // Increased from 64MB to 128MB for modern apps
 			status = "okay";
 		};
 

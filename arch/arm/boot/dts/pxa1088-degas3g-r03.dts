@@ -1353,7 +1353,6 @@
 		marvell,dsi-panel = <&mmp_dsi_panel>;
 		interrupt-parent = <&gpio>;
 		interrupts = <6 IRQ_TYPE_EDGE_RISING>;
-		marvell,panel-esd-en;
 		marvell,panel-esd-gpio = <&gpio 19 0>;
 		marvell,panel-esd-type = <IRQ_TYPE_EDGE_RISING>;
 		marvell,panel-backlight = <&backlight>;
