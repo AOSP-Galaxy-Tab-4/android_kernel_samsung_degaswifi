@@ -65,11 +65,14 @@ static ssize_t ssp_master_set(struct device *dev,
 			       struct device_attribute *attr,
 			       const char *buf, size_t count)
 {
-	int ret;
+	int ret, value;
 
-	ret = kstrtoint(buf, 10, &ssp_master);
+	ret = kstrtoint(buf, 10, &value);
 	if (ret)
 		return ret;
+	if (value != 0 && value != 1)
+		return -EINVAL;
+	ssp_master = value;
 
 	return count;
 }
@@ -86,11 +89,14 @@ static ssize_t gssp_master_set(struct device *dev,
 			       struct device_attribute *attr,
 			       const char *buf, size_t count)
 {
-	int ret;
+	int ret, value;
 
-	ret = kstrtoint(buf, 10, &gssp_master);
+	ret = kstrtoint(buf, 10, &value);
 	if (ret)
 		return ret;
+	if (value != 0 && value != 1)
+		return -EINVAL;
+	gssp_master = value;
 
 	return count;
 }
@@ -121,16 +127,23 @@ static int pxa_88pm805_hw_params(struct snd_pcm_substream *substream,
 {
 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
 	struct snd_soc_dai *cpu_dai = rtd->cpu_dai;
+	struct snd_soc_dai *codec_dai = rtd->codec_dai;
+	unsigned int fmt;
 	int ret;
 
 	if (ssp_master)
-		ret = snd_soc_dai_set_fmt(cpu_dai, SND_SOC_DAIFMT_I2S |
-			    SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_CBS_CFS);
+		fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
+			SND_SOC_DAIFMT_CBS_CFS;
 	else
-		ret = snd_soc_dai_set_fmt(cpu_dai, SND_SOC_DAIFMT_I2S |
-			    SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_CBM_CFM);
+		fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
+			SND_SOC_DAIFMT_CBM_CFM;
 
-	return ret;
+	/* Configure both ends of the serial link before starting the stream. */
+	ret = snd_soc_dai_set_fmt(codec_dai, fmt);
+	if (ret)
+		return ret;
+
+	return snd_soc_dai_set_fmt(cpu_dai, fmt);
 }
 
 static int pxa_88pm805_hifi_prepare(struct snd_pcm_substream *substream)

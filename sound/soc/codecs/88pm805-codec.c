@@ -47,6 +47,8 @@ static struct regmap *pm80x_get_companion(struct pm80x_chip *chip)
 	}
 
 	chip_comp = i2c_get_clientdata(chip->companion);
+	if (!chip_comp)
+		return NULL;
 
 	return chip_comp->regmap;
 }
@@ -101,17 +103,18 @@ static int pm805_write(struct snd_soc_codec *codec,
 	/* Enable pm800 audio mode */
 	map_comp = pm80x_get_companion(chip);
 
-	if (map_comp) {
-		if (reg >= PMIC_INDEX) {
-			if (reg == PM822_CLASS_D_1)
-				reg = PM822_CLASS_D_REG_BASE;
-			else if (reg == PM822_MIS_CLASS_D_1)
-				reg = PM822_MIS_CLASS_D_REG_1;
-			else if (reg == PM822_MIS_CLASS_D_2)
-				reg = PM822_MIS_CLASS_D_REG_2;
+	if (reg >= PMIC_INDEX) {
+		/* Never send a PMIC speaker-amplifier write to the codec bank. */
+		if (!map_comp)
+			return -ENODEV;
+		if (reg == PM822_CLASS_D_1)
+			reg = PM822_CLASS_D_REG_BASE;
+		else if (reg == PM822_MIS_CLASS_D_1)
+			reg = PM822_MIS_CLASS_D_REG_1;
+		else if (reg == PM822_MIS_CLASS_D_2)
+			reg = PM822_MIS_CLASS_D_REG_2;
 
-			map = map_comp;
-		}
+		map = map_comp;
 	}
 
 	ret = regmap_write(map, reg, value);
@@ -129,20 +132,27 @@ static int pm805_bulk_read_reg(struct snd_kcontrol *kcontrol,
 	struct snd_soc_codec *codec = snd_kcontrol_chip(kcontrol);
 	unsigned int reg = mc->reg;
 	unsigned char buf[PM805_MIXER_COEFFICIENT_MAX_NUM];
-	int i, count = 0;
+	int i, ret, count = 0;
 	struct pm80x_chip *chip = (struct pm80x_chip *)codec->control_data;
 
 	count = (ucontrol->value.integer.value[0] & 0xff);
 
-	if (count < 1 || count >= PM805_MIXER_COEFFICIENT_MAX_NUM) {
+	if (count < 1 || count > PM805_MIXER_COEFFICIENT_MAX_NUM) {
 
 		return -EINVAL;
 	}
 
 	dev_dbg(chip->dev, "%s: 0x%x, count %d\n", __func__, reg, count);
 
-	regmap_write(chip->regmap, reg, ucontrol->value.integer.value[1]);
-	i2c_master_recv(chip->client, buf, count);
+	ret = regmap_write(chip->regmap, reg,
+				ucontrol->value.integer.value[1]);
+	if (ret < 0)
+		return ret;
+	ret = i2c_master_recv(chip->client, buf, count);
+	if (ret < 0)
+		return ret;
+	if (ret != count)
+		return -EIO;
 	for (i = 0; i < count; i++) {
 		(ucontrol->value.integer.value[i]) = buf[i];
 		dev_dbg(chip->dev, "read value 0x%x\n", buf[i]);
@@ -457,7 +467,8 @@ static int pm805_hw_params(struct snd_pcm_substream *substream,
 			   struct snd_soc_dai *dai)
 {
 	struct snd_soc_codec *codec = dai->codec;
-	unsigned char inf, addr;
+	unsigned char inf, rate, addr;
+	int ret;
 
 	/* bit size */
 	switch (params_format(params)) {
@@ -477,45 +488,48 @@ static int pm805_hw_params(struct snd_pcm_substream *substream,
 		return -EINVAL;
 	}
 
-	addr = PM805_CODEC_SAI1_SETTING_1 + (dai->id - 1) * 0x5;
-	snd_soc_update_bits_locked(codec, addr, PM805_WLEN_24_BIT, inf);
-
-	/* sample rate */
+	/* Validate the complete request before changing either register. */
 	switch (params_rate(params)) {
 	case 8000:
-		inf = PM805_FSYN_RATE_8000;
+		rate = PM805_FSYN_RATE_8000;
 		break;
 	case 11025:
-		inf = PM805_FSYN_RATE_11025;
+		rate = PM805_FSYN_RATE_11025;
 		break;
 	case 16000:
-		inf = PM805_FSYN_RATE_16000;
+		rate = PM805_FSYN_RATE_16000;
 		break;
 	case 22050:
-		inf = PM805_FSYN_RATE_22050;
+		rate = PM805_FSYN_RATE_22050;
 		break;
 	case 32000:
-		inf = PM805_FSYN_RATE_32000;
+		rate = PM805_FSYN_RATE_32000;
 		break;
 	case 44100:
-		inf = PM805_FSYN_RATE_44100;
+		rate = PM805_FSYN_RATE_44100;
 		break;
 	case 48000:
-		inf = PM805_FSYN_RATE_48000;
+		rate = PM805_FSYN_RATE_48000;
 		break;
 	default:
 		return -EINVAL;
 	}
+	addr = PM805_CODEC_SAI1_SETTING_1 + (dai->id - 1) * 0x5;
+	ret = snd_soc_update_bits_locked(codec, addr, PM805_WLEN_24_BIT, inf);
+	if (ret < 0)
+		return ret;
 	addr = PM805_CODEC_SAI1_SETTING_2 + (dai->id - 1) * 0x5;
-	snd_soc_update_bits_locked(codec, addr, PM805_FSYN_RATE_128000, inf);
+	ret = snd_soc_update_bits_locked(codec, addr, PM805_FSYN_RATE_128000,
+					rate);
 
-	return 0;
+	return ret < 0 ? ret : 0;
 }
 
 static int pm805_set_dai_fmt(struct snd_soc_dai *codec_dai, unsigned int fmt)
 {
 	struct snd_soc_codec *codec = codec_dai->codec;
 	unsigned char inf = 0, mask = 0, addr;
+	int ret;
 
 	addr = PM805_CODEC_SAI1_SETTING_1 + (codec_dai->id - 1) * 0x5;
 
@@ -540,8 +554,8 @@ static int pm805_set_dai_fmt(struct snd_soc_dai *codec_dai, unsigned int fmt)
 		break;
 	}
 	mask |= PM805_SAI_MASTER | PM805_SAI_I2S_MODE;
-	snd_soc_update_bits_locked(codec, addr, mask, inf);
-	return 0;
+	ret = snd_soc_update_bits_locked(codec, addr, mask, inf);
+	return ret < 0 ? ret : 0;
 }
 
 static int pm805_set_bias_level(struct snd_soc_codec *codec,
@@ -649,9 +663,8 @@ static int pm805_probe(struct snd_soc_codec *codec)
 	codec->control_data = chip;
 
 	/* add below snd ctls to keep align with audio server */
-	snd_soc_add_codec_controls(codec, pm805_audio_controls,
-			     ARRAY_SIZE(pm805_audio_controls));
-	return 0;
+	return snd_soc_add_codec_controls(codec, pm805_audio_controls,
+					ARRAY_SIZE(pm805_audio_controls));
 }
 
 static int pm805_remove(struct snd_soc_codec *codec)
