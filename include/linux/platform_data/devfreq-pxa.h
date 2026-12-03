@@ -33,6 +33,8 @@ struct devfreq_platform_data {
  * This can be used to avoid driver use the same lvl Qos value
  * instead of different frequency on different platforms.
  */
+int pxa_ddr_freq_to_qos(unsigned int khz);
+
 enum ddr_pm_qos_constraint {
 	DDR_CONSTRAINT_LVL_RSV = 0,
 	DDR_CONSTRAINT_LVL0,

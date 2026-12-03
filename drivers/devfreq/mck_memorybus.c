@@ -1,3 +1,4 @@
+#include <linux/platform_data/gpu4dev.h>
 /*
  * linux/drivers/devfreq/mck4_memorybus.c
  *
@@ -36,41 +37,258 @@
 #define KHZ_TO_HZ   1000
 
 static struct ddr_devfreq_data *cur_data;
-#ifdef CONFIG_DEVFREQ_GOV_THROUGHPUT
-/* notifier to change the devfreq govoner's upthreshold */
-static int upthreshold_freq_notifer_call(struct notifier_block *nb,
-	       unsigned long val, void *data)
+
+/*
+ * Translate a DDR frequency request in kHz into the native
+ * platform PM QoS constraint level.
+ */
+int pxa_ddr_freq_to_qos(unsigned int khz)
 {
-	struct cpufreq_freqs *freq = data;
-	struct devfreq *devfreq = cur_data->devfreq;
+	struct devfreq_frequency_table *tbl;
+	unsigned int i, prev = 0;
+	int level = -EINVAL;
+	int selected = -EINVAL;
+
+	tbl = devfreq_frequency_get_table(DEVFREQ_DDR);
+	if (!tbl)
+		return -ENODEV;
+
+	for (i = 0; i <= DDR_FREQ_MAX; i++) {
+		if (tbl[i].frequency == DEVFREQ_TABLE_END)
+			return selected >= 0 ? selected : level;
+
+		if (i == DDR_FREQ_MAX ||
+		    !tbl[i].frequency ||
+		    (i && tbl[i].frequency <= prev))
+			return -EINVAL;
+
+		prev = tbl[i].frequency;
+		level = DDR_CONSTRAINT_LVL0 + i;
+
+		if (level >= DDR_CONSTRAINT_LVL_MAX)
+			return -EINVAL;
+
+		if (selected < 0 && prev >= khz)
+			selected = level;
+	}
+
+	return -EINVAL;
+}
+EXPORT_SYMBOL_GPL(pxa_ddr_freq_to_qos);
+
+#ifdef CONFIG_DEVFREQ_GOV_THROUGHPUT
+/*
+ * Combine CPU and GPU demand without allowing one client
+ * to cancel another client's bandwidth requirements.
+ */
+#define DDR_GPU_DEMAND_SLOTS 3
+
+static DEFINE_MUTEX(ddr_demand_lock);
+static bool ddr_cpu_high;
+static bool ddr_gpu_high[DDR_GPU_DEMAND_SLOTS];
+
+static struct devfreq_throughput_data devfreq_throughput_data;
+
+static void ddr_update_demand_locked(void)
+{
+	struct devfreq *devfreq;
 	struct devfreq_throughput_data *gov_data;
+	unsigned int threshold;
+	bool high = ddr_cpu_high;
 	int i;
 
-	if (val != CPUFREQ_POSTCHANGE)
-		return NOTIFY_OK;
+	if (!cur_data || !cur_data->devfreq)
+		return;
+
+	for (i = 0; i < DDR_GPU_DEMAND_SLOTS; i++)
+		high |= ddr_gpu_high[i];
+
+	devfreq = cur_data->devfreq;
 
 	mutex_lock(&devfreq->lock);
-	gov_data = devfreq->data;
-	if (freq->new >= cur_data->high_upthrd_swp) {
-		gov_data->upthreshold = cur_data->high_upthrd;
-		for (i = 0; i < gov_data->table_len; i++) {
-			gov_data->throughput_table[i].up =
-				gov_data->upthreshold * gov_data->freq_table[i] / 100;
-			gov_data->throughput_table[i].down =
-				(gov_data->upthreshold - gov_data->downdifferential) * gov_data->freq_table[i] / 100;
-		}
-	} else {
-		gov_data->upthreshold = DDR_DEVFREQ_UPTHRESHOLD;
-		for (i = 0; i < gov_data->table_len; i++) {
-			gov_data->throughput_table[i].up =
-				gov_data->upthreshold * gov_data->freq_table[i] / 100;
-			gov_data->throughput_table[i].down =
-				(gov_data->upthreshold - gov_data->downdifferential) * gov_data->freq_table[i] / 100;
-		}
-	}
-	mutex_unlock(&devfreq->lock);
 
-	trace_pxa_ddr_upthreshold(gov_data->upthreshold);
+	gov_data = devfreq->data;
+
+	if (gov_data != &devfreq_throughput_data ||
+	    !gov_data->throughput_table ||
+	    !gov_data->freq_table)
+		goto out;
+
+	threshold = high ? cur_data->high_upthrd :
+			  DDR_DEVFREQ_UPTHRESHOLD;
+
+	if (threshold > 100 ||
+	    threshold < gov_data->downdifferential)
+		goto out;
+
+	gov_data->upthreshold = threshold;
+
+	for (i = 0; i < gov_data->table_len; i++) {
+		gov_data->throughput_table[i].up =
+			threshold * gov_data->freq_table[i] / 100;
+
+		gov_data->throughput_table[i].down =
+			(threshold - gov_data->downdifferential) *
+			gov_data->freq_table[i] / 100;
+	}
+
+	trace_pxa_ddr_upthreshold(threshold);
+
+out:
+	mutex_unlock(&devfreq->lock);
+}
+
+
+#define DDR_GPU_HIGH_KHZ 416000
+
+int pxa_gpu_ddr_update_demand(unsigned int gpu,
+			      unsigned int khz)
+{
+	if (gpu >= DDR_GPU_DEMAND_SLOTS)
+		return -EINVAL;
+
+	mutex_lock(&ddr_demand_lock);
+
+	ddr_gpu_high[gpu] = khz >= DDR_GPU_HIGH_KHZ;
+	ddr_update_demand_locked();
+
+	mutex_unlock(&ddr_demand_lock);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(pxa_gpu_ddr_update_demand);
+
+struct ddr_gpu_notifier {
+	struct notifier_block nb;
+	struct srcu_notifier_head *chain;
+	unsigned int gpu;
+};
+
+static DEFINE_MUTEX(ddr_gpu_registration_lock);
+
+static struct ddr_gpu_notifier
+	ddr_gpu_notifiers[DDR_GPU_DEMAND_SLOTS];
+
+static int ddr_gpu_notifier_call(struct notifier_block *nb,
+				unsigned long action, void *data)
+{
+	struct ddr_gpu_notifier *slot;
+	struct gpufreq_freqs *freq = data;
+
+	slot = container_of(nb, struct ddr_gpu_notifier, nb);
+
+	if (!freq || freq->gpu != slot->gpu)
+		return NOTIFY_DONE;
+
+	if (action != GPUFREQ_POSTCHANGE &&
+	    action != GPUFREQ_POSTCHANGE_UP &&
+	    action != GPUFREQ_POSTCHANGE_DOWN)
+		return NOTIFY_DONE;
+
+	mutex_lock(&ddr_demand_lock);
+
+	if (action == GPUFREQ_POSTCHANGE_DOWN &&
+	    !freq->new_freq)
+		ddr_gpu_high[slot->gpu] = false;
+	else if (freq->new_freq)
+		ddr_gpu_high[slot->gpu] =
+			freq->new_freq >= DDR_GPU_HIGH_KHZ;
+
+	ddr_update_demand_locked();
+
+	mutex_unlock(&ddr_demand_lock);
+
+	return NOTIFY_OK;
+}
+
+int pxa_gpu_ddr_register_notifier(
+	struct srcu_notifier_head *chain, unsigned int gpu)
+{
+	struct ddr_gpu_notifier *slot;
+	int ret;
+
+	if (!chain || gpu >= DDR_GPU_DEMAND_SLOTS)
+		return -EINVAL;
+
+	mutex_lock(&ddr_gpu_registration_lock);
+
+	slot = &ddr_gpu_notifiers[gpu];
+
+	if (slot->chain) {
+		ret = -EBUSY;
+		goto out;
+	}
+
+	slot->gpu = gpu;
+	slot->nb.notifier_call = ddr_gpu_notifier_call;
+
+	ret = srcu_notifier_chain_register(chain, &slot->nb);
+
+	if (!ret)
+		slot->chain = chain;
+
+out:
+	mutex_unlock(&ddr_gpu_registration_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(pxa_gpu_ddr_register_notifier);
+
+int pxa_gpu_ddr_unregister_notifier(
+	struct srcu_notifier_head *chain, unsigned int gpu)
+{
+	struct ddr_gpu_notifier *slot;
+	int ret;
+
+	if (!chain || gpu >= DDR_GPU_DEMAND_SLOTS)
+		return -EINVAL;
+
+	mutex_lock(&ddr_gpu_registration_lock);
+
+	slot = &ddr_gpu_notifiers[gpu];
+
+	if (slot->chain != chain) {
+		ret = -ENOENT;
+		goto out;
+	}
+
+	ret = srcu_notifier_chain_unregister(chain, &slot->nb);
+
+	if (ret)
+		goto out;
+
+	slot->chain = NULL;
+
+	mutex_lock(&ddr_demand_lock);
+
+	ddr_gpu_high[gpu] = false;
+	ddr_update_demand_locked();
+
+	mutex_unlock(&ddr_demand_lock);
+
+out:
+	mutex_unlock(&ddr_gpu_registration_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(pxa_gpu_ddr_unregister_notifier);
+
+static int upthreshold_freq_notifer_call(struct notifier_block *nb,
+					unsigned long val, void *data)
+{
+	struct cpufreq_freqs *freq = data;
+
+	if (val != CPUFREQ_POSTCHANGE || !freq)
+		return NOTIFY_OK;
+
+	mutex_lock(&ddr_demand_lock);
+
+	if (cur_data) {
+		ddr_cpu_high =
+			freq->new >= cur_data->high_upthrd_swp;
+
+		ddr_update_demand_locked();
+	}
+
+	mutex_unlock(&ddr_demand_lock);
 
 	return NOTIFY_OK;
 }
@@ -1026,7 +1244,9 @@ static int ddr_devfreq_probe(struct platform_device *pdev)
 		reg_info[1] = DEFAULT_MCK_REG_SIZE;
 	}
 
-	data->dmc.hw_base = ioremap(reg_info[0], reg_info[1]);
+	data->dmc.hw_base = devm_ioremap(dev, reg_info[0], reg_info[1]);
+	if (!data->dmc.hw_base)
+		return -ENOMEM;
 
 	/* read MCK controller version */
 	data->dmc.version = MCK_UNKNOWN;
@@ -1070,11 +1290,25 @@ static int ddr_devfreq_probe(struct platform_device *pdev)
 	tbl = devfreq_frequency_get_table(DEVFREQ_DDR);
 	if (tbl) {
 		while (tbl->frequency != DEVFREQ_TABLE_END) {
+			if (i >= DDR_FREQ_MAX) {
+				dev_err(dev, "DDR frequency table exceeds capacity\n");
+				return -EINVAL;
+			}
+			if (!tbl->frequency ||
+			    (i && tbl->frequency <= data->ddr_freq_tbl[i - 1])) {
+				dev_err(dev, "Invalid DDR frequency table\n");
+				return -EINVAL;
+			}
 			data->ddr_freq_tbl[i] = tbl->frequency;
 			tbl++;
 			i++;
 		}
 		data->ddr_freq_tbl_len = i;
+	}
+
+	if (!data->ddr_freq_tbl_len) {
+		dev_err(dev, "Missing DDR frequency table\n");
+		return -EINVAL;
 	}
 
 	ddr_devfreq_profile.initial_freq =
@@ -1121,7 +1355,7 @@ static int ddr_devfreq_probe(struct platform_device *pdev)
 	if (freq_qos) {
 		qos_list = devm_kzalloc(dev,
 			sizeof(struct devfreq_pm_qos_table)
-				* data->ddr_freq_tbl_len, GFP_KERNEL);
+				* (data->ddr_freq_tbl_len + 1), GFP_KERNEL);
 		if (qos_list == NULL) {
 			dev_err(dev, "Cannot allocate memory for qos_list.\n");
 			return -ENOMEM;
@@ -1244,15 +1478,29 @@ static int ddr_devfreq_probe(struct platform_device *pdev)
 	 * register the notifier to cpufreq driver,
 	 * it is triggered when core freq-chg is done
 	 */
-	cpufreq_register_notifier(&upthreshold_freq_notifier,
-					CPUFREQ_TRANSITION_NOTIFIER);
-#endif
+	mutex_lock(&ddr_demand_lock);
 	cur_data = data;
+	ddr_cpu_high = false;
+	mutex_unlock(&ddr_demand_lock);
+
+	ret = cpufreq_register_notifier(
+			&upthreshold_freq_notifier,
+			CPUFREQ_TRANSITION_NOTIFIER);
+	if (ret) {
+		mutex_lock(&ddr_demand_lock);
+		cur_data = NULL;
+		mutex_unlock(&ddr_demand_lock);
+		goto err_file_create5;
+	}
+#else
+	cur_data = data;
+#endif
 	platform_set_drvdata(pdev, data);
 	ddr_perf_counter_init(data);
 
 	return 0;
 err_file_create5:
+	device_remove_file(&pdev->dev, &dev_attr_ddr_min);
 	device_remove_file(&pdev->dev, &dev_attr_high_upthrd_swp);
 	device_remove_file(&pdev->dev, &dev_attr_high_upthrd);
 err_file_create4:
@@ -1277,9 +1525,25 @@ static int ddr_devfreq_remove(struct platform_device *pdev)
 {
 	struct ddr_devfreq_data *data = platform_get_drvdata(pdev);
 
+#ifdef CONFIG_DEVFREQ_GOV_THROUGHPUT
+	cpufreq_unregister_notifier(
+			&upthreshold_freq_notifier,
+			CPUFREQ_TRANSITION_NOTIFIER);
+
+	mutex_lock(&ddr_demand_lock);
+	cur_data = NULL;
+	ddr_cpu_high = false;
+	mutex_unlock(&ddr_demand_lock);
+#else
+	cur_data = NULL;
+#endif
+
+
 	device_remove_file(&pdev->dev, &dev_attr_disable_ddr_fc);
 	device_remove_file(&pdev->dev, &dev_attr_ddr_freq);
 	device_remove_file(&pdev->dev, &dev_attr_ddr_profiling);
+	device_remove_file(&pdev->dev, &dev_attr_ddr_max);
+	device_remove_file(&pdev->dev, &dev_attr_ddr_min);
 	device_remove_file(&pdev->dev, &dev_attr_high_upthrd_swp);
 	device_remove_file(&pdev->dev, &dev_attr_high_upthrd);
 	devfreq_remove_device(data->devfreq);
