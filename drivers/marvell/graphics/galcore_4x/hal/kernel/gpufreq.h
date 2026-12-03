@@ -98,8 +98,10 @@ struct gpufreq_real_policy {
     struct gpufreq_governor *governor;
 };
 
-#define GPUFREQ_PRECHANGE   (0)
-#define GPUFREQ_POSTCHANGE  (1)
+#define GPUFREQ_PRECHANGE    (0)
+#define GPUFREQ_POSTCHANGE   (1)
+#define GPUFREQ_POSTCHANGE_UP    (2)   /* Internal state, normalized by st_trans() */
+#define GPUFREQ_POSTCHANGE_DOWN  (3)   /* Internal state, normalized by st_trans() */
 
 #if MRVL_CONFIG_DEVFREQ_GOV_THROUGHPUT
 #define st_trans(action)                         \

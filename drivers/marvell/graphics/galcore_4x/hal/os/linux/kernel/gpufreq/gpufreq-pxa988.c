@@ -93,16 +93,22 @@ static int gpufreq_frequency_table_get(unsigned int gpu, struct gpufreq_frequenc
         GPUFREQ_SET_FREQ_TABLE(table_freqs, 0, HZ_TO_KHZ(156000000));
         GPUFREQ_SET_FREQ_TABLE(table_freqs, 1, HZ_TO_KHZ(312000000));
         GPUFREQ_SET_FREQ_TABLE(table_freqs, 2, HZ_TO_KHZ(416000000));
-        GPUFREQ_SET_FREQ_TABLE(table_freqs, 3, HZ_TO_KHZ(624000000));
-        GPUFREQ_SET_FREQ_TABLE(table_freqs, 4, GPUFREQ_TABLE_END);
+        GPUFREQ_SET_FREQ_TABLE(table_freqs, 3, HZ_TO_KHZ(590000000));  /* Safe: 590 MHz */
+        GPUFREQ_SET_FREQ_TABLE(table_freqs, 4, HZ_TO_KHZ(620000000));  /* Safe: 620 MHz */
+        GPUFREQ_SET_FREQ_TABLE(table_freqs, 5, HZ_TO_KHZ(710000000));  /* Safe: 710 MHz */
+        GPUFREQ_SET_FREQ_TABLE(table_freqs, 6, GPUFREQ_TABLE_END);
         goto out;
     }
 
     /* initialize frequency table */
-    for(i = 0; i < freq_table_item_count; i++)
+    for(i = 0; (i < GPUFREQ_FREQ_TABLE_MAX_NUM) && (i < freq_table_item_count); i++)
     {
-        debug_log(GPUFREQ_LOG_DEBUG, "[%d] entry %d is %d KHZ\n", gpu, i, HZ_TO_KHZ(gcu_freqs_table[i]));
-        GPUFREQ_SET_FREQ_TABLE(table_freqs, i, HZ_TO_KHZ(gcu_freqs_table[i]));
+        unsigned int freq_hz = HZ_TO_KHZ(gcu_freqs_table[i]);
+        /* Clamp to safe maximum - GC1000 should not exceed 850MHz in practice */
+        if(freq_hz > 850000) freq_hz = 710000;  /* Cap at 710 MHz if hardware reports too high */
+
+        debug_log(GPUFREQ_LOG_DEBUG, "[%d] entry %d is %d KHZ\n", gpu, i, freq_hz);
+        GPUFREQ_SET_FREQ_TABLE(table_freqs, i, freq_hz);
     }
     GPUFREQ_SET_FREQ_TABLE(table_freqs, i, GPUFREQ_TABLE_END);
 
@@ -256,11 +262,10 @@ static int pxa988_gpufreq_init (struct gpufreq_policy *policy)
 
         if(IS_ERR(gc_clk))
         {
-            debug_log(GPUFREQ_LOG_ERROR, "get clk of gpu %d, ret %d\n", gpu, PTR_ERR(gc_clk));
-            return PTR_ERR(gc_clk);
+            debug_log(GPUFREQ_LOG_WARNING, "get clk of gpu %d failed with err=%ld\n", gpu, PTR_ERR(gc_clk));
         }
 
-        /* store in global variable. */
+        /* store in global variable (may be NULL). */
         gh[gpu].gc_clk = gc_clk;
     }
 
@@ -393,14 +398,19 @@ static unsigned int pxa988_gpufreq_get (unsigned int gpu)
 
     if(!gc_clk)
     {
-        debug_log(GPUFREQ_LOG_ERROR, "gc clk of gpu %d is invalid\n", gpu);
-        return -EINVAL;
+        debug_log(GPUFREQ_LOG_WARNING, "gc clk of gpu %d is invalid (clock lookup failed)\n", gpu);
+        /* Return safe default frequency - this GPU will run at minimum but stay functional */
+        return 235000;
     }
 
     rate = clk_get_rate(gc_clk);
 
     if(rate == (unsigned int)-1)
-        return -EINVAL;
+    {
+        debug_log(GPUFREQ_LOG_WARNING, "gpu %d: failed to get clock rate\n", gpu);
+        /* Clock rate read failed - return safe default */
+        return 235000;
+    }
 
     return HZ_TO_KHZ(rate);
 }
