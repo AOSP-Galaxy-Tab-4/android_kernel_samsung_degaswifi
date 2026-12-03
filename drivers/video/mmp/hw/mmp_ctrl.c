@@ -45,6 +45,17 @@
 #define CREATE_TRACE_POINTS
 #include <video/mmp_trace.h>
 
+static void trace_display_registers(struct mmp_path *path, u32 status, u32 phase)
+{
+#ifdef CONFIG_TRACEPOINTS
+	/* This 3.10 tree has no generated trace_<event>_enabled() helper. */
+	if (static_key_false(&__tracepoint_display_irq.key))
+		trace_display_irq(path->id, status, phase,
+			atomic_read(&path->commit),
+			readl_relaxed(&path_regs(path)->g_0));
+#endif
+}
+
 static inline void path_shadow_trigger(struct mmp_path *path)
 {
 	u32 tmp;
@@ -496,8 +507,10 @@ static irqreturn_t ctrl_handle_irq(int irq, void *dev_id)
 			if (!(disp_done & display_done_imask(id)))
 				continue;
 			path = ctrl->path_plats[id].path;
-			if (path)
-				slave = path->slave;
+			if (!path)
+				continue;
+			slave = path->slave;
+			trace_display_registers(path, isr_en, 0);
 			if ((disp_done & display_done_imask(id)) &&
 				(!(vsync_done & vsync_imasks))) {
 				/* Some special usage need wait this kinde of vsync */
@@ -510,14 +523,30 @@ static irqreturn_t ctrl_handle_irq(int irq, void *dev_id)
 			if (slave && slave->vsync.handle_irq)
 				slave->vsync.handle_irq(&slave->vsync);
 			if ((disp_done & display_done_imask(id)) &&
-				(!(vsync_done & vsync_imasks))) {
+				(!DISP_GEN4(ctrl->version) ||
+				!(vsync_done & vsync_imasks))) {
+				/*
+				 * Legacy ISR bits are latched events: a pending
+				 * VSYNC does not cancel the frame-done event.
+				 * Discarding a coalesced EOF can starve commits
+				 * for many frames and strand release fences.
+				 * Keep the special-vsync/DFC window above narrow,
+				 * and retain GEN4's existing trigger condition.
+				 */
 				spin_lock(&path->commit_lock);
 				if (path && atomic_read(&path->commit)) {
+					trace_display_registers(path, isr_en, 1);
 					handle_shadows(path);
 					/* update slave path */
 					if (path->slave)
 						handle_shadows(path->slave);
 					atomic_set(&path->commit, 0);
+					/* Normal-vsync notification above precedes this
+					 * consumption. Only now can another trigger
+					 * claim the pending slot under commit_lock.
+					 */
+					wake_up_all(&path->commit_wait);
+					trace_display_registers(path, isr_en, 2);
 					trace_commit(path, 0);
 				}
 				spin_unlock(&path->commit_lock);
@@ -995,6 +1024,17 @@ static int overlay_set_surface(struct mmp_overlay *overlay,
 	struct mmp_vdma_info *vdma;
 	struct mmp_shadow *shadow;
 	int overlay_id = overlay->id;
+	int ret;
+
+	/* Queue allocation must succeed before publishing the new surface state. */
+	shadow = overlay->shadow;
+	if (overlay->ops->trigger) {
+		if (!shadow || !shadow->ops || !shadow->ops->set_surface)
+			return -ENODEV;
+		ret = shadow->ops->set_surface(shadow, win, addr);
+		if (ret)
+			return ret;
+	}
 
 	/* FIXME: assert addr supported */
 	memcpy(&overlay->addr, addr, sizeof(struct mmp_addr));
@@ -1006,12 +1046,8 @@ static int overlay_set_surface(struct mmp_overlay *overlay,
 	if (vdma && vdma->ops && vdma->ops->set_win)
 		vdma->ops->set_win(vdma, win);
 
-	shadow = overlay->shadow;
 	/* Check whether there is software trigger */
-	if (overlay->ops->trigger) {
-		if (shadow && shadow->ops && shadow->ops->set_surface)
-			shadow->ops->set_surface(shadow, win, addr);
-	} else {
+	if (!overlay->ops->trigger) {
 		if (overlay_is_vid(overlay_id)) {
 			writel_relaxed(addr->phys[0], &regs->v_y0);
 			writel_relaxed(addr->phys[1], &regs->v_u0);

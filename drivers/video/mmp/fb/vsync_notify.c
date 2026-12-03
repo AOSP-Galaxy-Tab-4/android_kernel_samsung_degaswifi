@@ -137,7 +137,7 @@ int mmpfb_overlay_vsync_notify_init(struct mmpfb_info *fbi)
 				WQ_UNBOUND | WQ_MEM_RECLAIM, 1);
 	if (!fbi->vsync.wq) {
 		dev_err(fbi->dev, "alloc_workqueue failed\n");
-		return ret;
+		return -ENOMEM;
 	}
 
 	INIT_WORK(&fbi->vsync.fence_work, mmpfb_overlay_fence_work);
@@ -164,6 +164,7 @@ int mmpfb_vsync_notify_init(struct mmpfb_info *fbi)
 	ret = device_create_file(fbi->dev, &dev_attr_vsync_ts);
 	if (ret < 0) {
 		dev_err(fbi->dev, "device attr create fail: %d\n", ret);
+		device_remove_file(fbi->dev, &dev_attr_vsync);
 		return ret;
 	}
 
@@ -172,17 +173,19 @@ int mmpfb_vsync_notify_init(struct mmpfb_info *fbi)
 				WQ_UNBOUND | WQ_MEM_RECLAIM, 1);
 	if (!fbi->vsync.wq) {
 		dev_err(fbi->dev, "alloc_workqueue failed\n");
-		return ret;
+		device_remove_file(fbi->dev, &dev_attr_vsync_ts);
+		device_remove_file(fbi->dev, &dev_attr_vsync);
+		return -ENOMEM;
 	}
 
 	INIT_WORK(&fbi->vsync.work, mmpfb_vsync_notify_work);
 	INIT_WORK(&fbi->vsync.fence_work, mmpfb_overlay_fence_work);
+	fbi->vsync.attrs_created = true;
+	mmpfb_vcnt_clean(fbi);
 	notifier_node->cb_notify = mmpfb_vsync_cb;
 	notifier_node->cb_data = (void *)fbi;
 	mmp_path_register_vsync_cb(fbi->path,
 				notifier_node);
-
-	mmpfb_vcnt_clean(fbi);
 
 	return ret;
 }
@@ -191,6 +194,11 @@ void mmpfb_vsync_notify_deinit(struct mmpfb_info *fbi)
 {
 	mmp_path_unregister_vsync_cb(fbi->path,
 			&fbi->vsync.notifier_node);
-	device_remove_file(fbi->dev, &dev_attr_vsync_ts);
+	if (fbi->vsync.attrs_created) {
+		device_remove_file(fbi->dev, &dev_attr_vsync);
+		device_remove_file(fbi->dev, &dev_attr_vsync_ts);
+		fbi->vsync.attrs_created = false;
+	}
 	destroy_workqueue(fbi->vsync.wq);
+	fbi->vsync.wq = NULL;
 }

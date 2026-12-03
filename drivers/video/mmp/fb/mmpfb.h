@@ -29,6 +29,7 @@
 
 struct mmpfb_vsync {
 	int en;
+	bool attrs_created;
 	uint64_t ts_nano;
 	struct work_struct work;
 	struct work_struct fence_work;
@@ -95,6 +96,7 @@ extern void check_pitch(struct mmp_surface *surface);
 extern int mmpfb_fence_sync_open(struct fb_info *info);
 extern int mmpfb_fence_sync_release(struct fb_info *info);
 extern int mmpfb_ioctl_flip_fence(struct fb_info *info, unsigned long arg);
+extern int mmpfb_ioctl_flip_galcore5(struct fb_info *info, unsigned long arg);
 extern void mmpfb_overlay_fence_work(struct work_struct *work);
 extern void mmpfb_fence_pause(struct mmpfb_info *fbi);
 extern void mmpfb_fence_store_commit_id(struct mmpfb_info *fbi);

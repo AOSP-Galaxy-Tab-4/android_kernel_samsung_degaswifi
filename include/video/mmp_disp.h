@@ -125,6 +125,7 @@ struct mmp_alpha {
 };
 
 #ifdef __KERNEL__
+#include <linux/spinlock.h>
 #include <linux/kthread.h>
 #include <linux/device.h>
 #include <linux/backlight.h>
@@ -559,6 +560,8 @@ struct mmp_vsync {
 	wait_queue_head_t waitqueue;
 	void (*handle_irq)(struct mmp_vsync *vsync);
 	struct list_head	notifier_list;
+	/* Callbacks run in IRQ context and must not modify this list or sleep. */
+	spinlock_t notifier_lock;
 };
 
 struct mmp_mach_debug_irq_count {
@@ -594,6 +597,8 @@ struct mmp_path {
 	/* commit flag */
 	atomic_t commit;
 	spinlock_t commit_lock;
+	/* A shadow-consumed acknowledgement, not a display-retire fence. */
+	wait_queue_head_t commit_wait;
 
 	/*master/slave path*/
 	struct mmp_path *master;
@@ -695,19 +700,27 @@ static inline void mmp_path_register_vsync_cb(
 		struct mmp_path *path,
 		struct mmp_vsync_notifier_node *notifier_node)
 {
-	if (path)
+	unsigned long flags;
+
+	if (path) {
+		spin_lock_irqsave(&path->vsync.notifier_lock, flags);
 		list_add_tail(&notifier_node->node,
 				&path->vsync.notifier_list);
+		spin_unlock_irqrestore(&path->vsync.notifier_lock, flags);
+	}
 }
 
 static inline void mmp_path_unregister_vsync_cb(
 		struct mmp_path *path,
 		struct mmp_vsync_notifier_node *notifier_node)
 {
+	unsigned long flags;
+
 	if (path) {
-		notifier_node->cb_notify = NULL;
-		notifier_node->cb_data = NULL;
-		list_del(&notifier_node->node);
+		/* Wait for any running callback before the owner destroys its data. */
+		spin_lock_irqsave(&path->vsync.notifier_lock, flags);
+		list_del_init(&notifier_node->node);
+		spin_unlock_irqrestore(&path->vsync.notifier_lock, flags);
 	}
 }
 
@@ -715,9 +728,14 @@ static inline void mmp_path_register_special_vsync_cb(
 		struct mmp_path *path,
 		struct mmp_vsync_notifier_node *notifier_node)
 {
-	if (path)
+	unsigned long flags;
+
+	if (path) {
+		spin_lock_irqsave(&path->special_vsync.notifier_lock, flags);
 		list_add_tail(&notifier_node->node,
 				&path->special_vsync.notifier_list);
+		spin_unlock_irqrestore(&path->special_vsync.notifier_lock, flags);
+	}
 }
 
 static inline struct mmp_overlay *mmp_path_get_overlay(

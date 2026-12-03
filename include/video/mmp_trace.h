@@ -7,6 +7,37 @@
 #include <linux/tracepoint.h>
 #include "sync.h"
 
+/*
+ * Raw IRQ/register observations only. These are NOT release/latch guarantees.
+ * phase: 0 before callbacks, 1 before shadow application, 2 after application.
+ * Correlate with surface/addr/commit/fence events during controlled testing.
+ */
+TRACE_EVENT(display_irq,
+	TP_PROTO(u32 id, u32 status, u32 phase, u32 commit, u32 graphics_addr),
+
+	TP_ARGS(id, status, phase, commit, graphics_addr),
+
+	TP_STRUCT__entry(
+		__field(u32, id)
+		__field(u32, status)
+		__field(u32, phase)
+		__field(u32, commit)
+		__field(u32, graphics_addr)
+	),
+
+	TP_fast_assign(
+		__entry->id = id;
+		__entry->status = status;
+		__entry->phase = phase;
+		__entry->commit = commit;
+		__entry->graphics_addr = graphics_addr;
+	),
+
+	TP_printk("path=%u irq=0x%x phase=%u commit=%u g_addr=0x%x",
+		__entry->id, __entry->status, __entry->phase,
+		__entry->commit, __entry->graphics_addr)
+);
+
 TRACE_EVENT(surface,
 	TP_PROTO(u32 id, struct mmp_surface *surface),
 

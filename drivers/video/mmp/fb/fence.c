@@ -23,6 +23,7 @@
 #include <linux/uaccess.h>
 #include <linux/fb.h>
 #include <linux/file.h>
+#include <linux/string.h>
 #include <video/mmp_trace.h>
 #include "mmpfb.h"
 #include "sync.h"
@@ -53,6 +54,7 @@ int mmpfb_fence_sync_open(struct fb_info *info)
 		return -ENOMEM;
 	}
 	fbi->fence_timeline = timeline;
+	memset(&fbi->fence_surface, 0, sizeof(fbi->fence_surface));
 	fbi->fence_next_frame_id = 1;
 	fbi->fence_commit_id = 1;
 	mutex_unlock(&fbi->fence_mutex);
@@ -64,12 +66,13 @@ EXPORT_SYMBOL_GPL(mmpfb_fence_sync_open);
 int mmpfb_fence_sync_release(struct fb_info *info)
 {
 	struct mmpfb_info *fbi = info->par;
-	struct sw_sync_timeline *timeline = fbi->fence_timeline;
+	struct sw_sync_timeline *timeline;
 
-	if (!timeline)
-		return 0;
 	mutex_lock(&fbi->fence_mutex);
-	sync_timeline_destroy(&timeline->obj);
+	timeline = fbi->fence_timeline;
+	fbi->fence_timeline = NULL;
+	if (timeline)
+		sync_timeline_destroy(&timeline->obj);
 	mutex_unlock(&fbi->fence_mutex);
 	return 0;
 }
@@ -101,9 +104,10 @@ int mmpfb_ioctl_flip_fence(struct fb_info *info, unsigned long arg)
 		if (fd < 0)
 			return fd;
 		mutex_lock(&fbi->fence_mutex);
-		fbi->fence_surface = surface;
-		pt = sw_sync_pt_create(timeline, ++fbi->fence_next_frame_id);
-		mutex_unlock(&fbi->fence_mutex);
+		/* Publish the sequence/address only once the result reaches userspace.
+		 * Allocation or user-copy failures must leave submission state intact.
+		 */
+		pt = sw_sync_pt_create(timeline, fbi->fence_next_frame_id + 1);
 		if (pt == NULL) {
 			err = -ENOMEM;
 			goto err;
@@ -119,13 +123,16 @@ int mmpfb_ioctl_flip_fence(struct fb_info *info, unsigned long arg)
 		surface.fence_fd = fd;
 		if (copy_to_user((void __user *)arg, &surface,
 					sizeof(struct mmp_surface))) {
+			/* The fence owns pt after sync_fence_create succeeds. */
 			sync_fence_put(fence);
-			sync_pt_free(pt);
 			err = -EFAULT;
 			goto err;
 		}
 
 		sync_fence_install(fence, fd);
+		fbi->fence_surface = surface;
+		fbi->fence_next_frame_id++;
+		mutex_unlock(&fbi->fence_mutex);
 	}
 
 	check_pitch(&surface);
@@ -133,10 +140,160 @@ int mmpfb_ioctl_flip_fence(struct fb_info *info, unsigned long arg)
 
 	return 0;
 err:
+	mutex_unlock(&fbi->fence_mutex);
 	put_unused_fd(fd);
 	return err;
 }
 EXPORT_SYMBOL_GPL(mmpfb_ioctl_flip_fence);
+
+/*
+ * The donor framebuffer post uses phys[0] only for packed RGB. Its remaining
+ * phys[] words are not initialized by that binary and are NOT plane addresses
+ * in this restricted ABI. Do not pass them to hardware. Metadata, descriptor
+ * and flags ARE initialized, and must describe the supported linear format.
+ */
+static int galcore5_surface_to_legacy(struct mmpfb_info *fbi,
+		const struct mmp_surface_galcore5 *src, struct mmp_surface *dst)
+{
+	const struct mmp_win *win = &src->win;
+	u64 frame_bytes, offset;
+	unsigned int stride;
+	int i;
+
+	if (fbi->id != 0 || fbi->fb_size <= 0 || !fbi->fb_start_dma)
+		return -ENODEV;
+	if (src->flag != WAIT_VSYNC || src->descriptor != -1 ||
+			src->fence_fd != -1)
+		return -EINVAL;
+	for (i = 0; i < 3; i++)
+		if (src->hdr_addr[i] || src->hdr_size[i])
+			return -EOPNOTSUPP;
+	switch (win->pix_fmt) {
+	case PIXFMT_RGB565:
+	case PIXFMT_BGR565:
+	case PIXFMT_RGB888PACK:
+	case PIXFMT_BGR888PACK:
+	case PIXFMT_RGB888UNPACK:
+	case PIXFMT_BGR888UNPACK:
+	case PIXFMT_RGBA888:
+	case PIXFMT_BGRA888:
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+	stride = pixfmt_to_stride(win->pix_fmt);
+	/*
+	 * The donor's Android-format -> MMP enum mapping is not the legacy PXA
+	 * controller's channel-order contract. fbdev's negotiated bitfields are
+	 * authoritative for its own framebuffer pages (the donor allocates from
+	 * exactly that mapping). For example Android RGBA byte order R:0/B:16
+	 * is PIXFMT_BGRA888 in this legacy controller, not donor PIXFMT_RGBA888.
+	 */
+	if (fbi->pix_fmt < PIXFMT_RGB565 || fbi->pix_fmt > PIXFMT_BGRA888 ||
+			fbi->pix_fmt == PIXFMT_RGB1555 ||
+			fbi->pix_fmt == PIXFMT_BGR1555 ||
+			(unsigned int)pixfmt_to_stride(fbi->pix_fmt) != stride)
+		return -EINVAL;
+	if (!win->xsrc || !win->ysrc ||
+			win->xsrc != fbi->fb_info->var.xres ||
+			win->ysrc != fbi->fb_info->var.yres ||
+			win->xdst != win->xsrc || win->ydst != win->ysrc ||
+			win->xpos || win->ypos ||
+			stride * 8 != fbi->fb_info->var.bits_per_pixel ||
+			win->pitch[0] != fbi->fb_info->fix.line_length ||
+			(u64)win->xsrc * stride > win->pitch[0] ||
+			win->pitch[1] || win->pitch[2])
+		return -EINVAL;
+
+	frame_bytes = (u64)win->pitch[0] * win->ysrc;
+	if (!frame_bytes || frame_bytes > (u64)fbi->fb_size ||
+			src->phys[0] < (u64)fbi->fb_start_dma)
+		return -EINVAL;
+	offset = (u64)src->phys[0] - fbi->fb_start_dma;
+	/* The fd owns the fbdev allocation, not arbitrary physical/GPU memory. */
+	if (offset > (u64)fbi->fb_size - frame_bytes ||
+			(u32)offset % (u32)frame_bytes ||
+			(u64)src->phys[0] + frame_bytes > (1ULL << 32))
+		return -EINVAL;
+
+	memset(dst, 0, sizeof(*dst));
+	dst->win = *win;
+	dst->win.pix_fmt = fbi->pix_fmt;
+	/* The matched donor does not initialize these unused crop words either. */
+	dst->win.left_crop = dst->win.right_crop = 0;
+	dst->win.up_crop = dst->win.bottom_crop = 0;
+	dst->addr.phys[0] = src->phys[0];
+	dst->flag = src->flag;
+	dst->fence_fd = -1;
+	return 0;
+}
+
+int mmpfb_ioctl_flip_galcore5(struct fb_info *info, unsigned long arg)
+{
+	struct mmpfb_info *fbi = info->par;
+	struct mmp_surface_galcore5 donor;
+	struct mmp_surface surface;
+	struct sync_pt *pt;
+	struct sync_fence *fence;
+	int fd, ret;
+
+	BUILD_BUG_ON(sizeof(struct mmp_surface) != 68);
+	BUILD_BUG_ON(sizeof(struct mmp_surface_galcore5) != 96);
+	BUILD_BUG_ON(offsetof(struct mmp_surface_galcore5, flag) != 84);
+	BUILD_BUG_ON(offsetof(struct mmp_surface_galcore5, fence_fd) != 88);
+	BUILD_BUG_ON(offsetof(struct mmp_surface_galcore5, descriptor) != 92);
+
+	if (copy_from_user(&donor, (void __user *)arg, sizeof(donor)))
+		return -EFAULT;
+	ret = galcore5_surface_to_legacy(fbi, &donor, &surface);
+	if (ret)
+		return ret;
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd < 0)
+		return fd;
+	mutex_lock(&fbi->fence_mutex);
+	if (!fbi->fence_timeline) {
+		ret = -ENODEV;
+		goto err_fd;
+	}
+	if (fbi->fence_next_frame_id >= UINT_MAX - 1) {
+		ret = -EOVERFLOW;
+		goto err_fd;
+	}
+	/* Every submission gets its own point, even for a repeated address. */
+	pt = sw_sync_pt_create(fbi->fence_timeline, fbi->fence_next_frame_id + 1);
+	if (!pt) {
+		ret = -ENOMEM;
+		goto err_fd;
+	}
+	fence = sync_fence_create("mmp-galcore5", pt);
+	if (!fence) {
+		sync_pt_free(pt);
+		ret = -ENOMEM;
+		goto err_fd;
+	}
+	donor.fence_fd = fd;
+	if (copy_to_user((void __user *)arg, &donor, sizeof(donor))) {
+		ret = -EFAULT;
+		goto err_fence;
+	}
+	ret = mmp_overlay_set_surface(fbi->overlay, &surface.win, &surface.addr);
+	/* Legacy set_surface returns phys[0] on success, not a zero status. */
+	if (ret < 0)
+		goto err_fence;
+	sync_fence_install(fence, fd);
+	fbi->fence_surface = surface;
+	fbi->fence_next_frame_id++;
+	mutex_unlock(&fbi->fence_mutex);
+	return 0;
+
+err_fence:
+	sync_fence_put(fence);
+err_fd:
+	mutex_unlock(&fbi->fence_mutex);
+	put_unused_fd(fd);
+	return ret;
+}
 
 void mmpfb_overlay_fence_work(struct work_struct *work)
 {
@@ -146,12 +303,11 @@ void mmpfb_overlay_fence_work(struct work_struct *work)
 	       container_of(vsync, struct mmpfb_info, vsync);
 	struct sw_sync_timeline *timeline;
 
-	if (!atomic_read(&fbi->op_count))
-		return;
-
+	/* Last close destroys the timeline under this same mutex. */
+	mutex_lock(&fbi->fence_mutex);
 	timeline = fbi->fence_timeline;
-	if (!timeline)
-		return;
+	if (!atomic_read(&fbi->op_count) || !timeline)
+		goto out;
 
 	/*
 	 *  init next_frame_id = 1, when flip one frame, next_frame_id = 2,
@@ -159,13 +315,13 @@ void mmpfb_overlay_fence_work(struct work_struct *work)
 	 *  fence_commit_id-1, then set time_line.value = fence_commit_id
 	 * -1, and signal to release PT(previous timeline point).
 	 */
-	mutex_lock(&fbi->fence_mutex);
 	trace_fence(&timeline->obj, fbi->overlay->id, fbi->fence_commit_id,
 		fbi->fence_next_frame_id, 0);
 	if (timeline->value < (fbi->fence_commit_id - 1)) {
 		timeline->value = fbi->fence_commit_id - 1;
 		sync_timeline_signal(&timeline->obj);
 	}
+out:
 	mutex_unlock(&fbi->fence_mutex);
 }
 EXPORT_SYMBOL_GPL(mmpfb_overlay_fence_work);
@@ -173,14 +329,17 @@ EXPORT_SYMBOL_GPL(mmpfb_overlay_fence_work);
 /* when DMA off, need to call the fuction to signal all the waiting fence */
 void mmpfb_fence_pause(struct mmpfb_info *fbi)
 {
-	struct sw_sync_timeline *timeline = fbi->fence_timeline;
-	if (!timeline)
-		return;
+	struct sw_sync_timeline *timeline;
+
 	mutex_lock(&fbi->fence_mutex);
+	timeline = fbi->fence_timeline;
+	if (!timeline)
+		goto out;
 	fbi->fence_next_frame_id += 1;
 	fbi->fence_commit_id = fbi->fence_next_frame_id;
 	trace_fence(&timeline->obj, fbi->overlay->id, fbi->fence_commit_id,
 		fbi->fence_next_frame_id, 1);
+out:
 	mutex_unlock(&fbi->fence_mutex);
 }
 EXPORT_SYMBOL_GPL(mmpfb_fence_pause);

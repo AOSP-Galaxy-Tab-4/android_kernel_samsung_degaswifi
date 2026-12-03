@@ -201,7 +201,11 @@ static int enable_commit_dma(struct fb_info *info, unsigned long arg)
 static int enable_commit(struct fb_info *info, unsigned long arg)
 {
 	struct mmpfb_info *fbi = info->par;
-	mmp_overlay_set_trigger(fbi->overlay);
+	int ret;
+
+	ret = mmp_overlay_set_trigger(fbi->overlay);
+	if (ret)
+		return ret;
 	mmpfb_fence_store_commit_id(fbi);
 	return 0;
 }
@@ -373,16 +377,16 @@ int mmpfb_ioctl(struct fb_info *info, unsigned int cmd, unsigned long arg)
 
 	switch (cmd) {
 	case FB_IOCTL_QUERY_GLOBAL_INFO:
-		get_global_info(info, arg);
-		break;
+		return get_global_info(info, arg);
 	case FB_IOCTL_FLIP_COMMIT:
-		enable_commit(info, arg);
-		break;
+		return enable_commit(info, arg);
 	case FB_IOCTL_WAIT_VSYNC:
 		mmp_path_wait_vsync(fbi->path);
 		break;
 	case FB_IOCTL_FLIP_USR_BUF:
 		return flip_buffer(info, arg);
+	case FB_IOCTL_FLIP_GALCORE5:
+		return mmpfb_ioctl_flip_galcore5(info, arg);
 	case FB_IOCTL_FLIP_VSYNC:
 		return flip_buffer_vsync(info, arg);
 	case FB_IOCTL_GAMMA_SET:

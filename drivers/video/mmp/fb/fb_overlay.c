@@ -60,8 +60,11 @@ static int mmpfb_overlay_open(struct fb_info *info, int user)
 	struct mmpfb_info *fbi = info->par;
 	int ret = 0;
 
-	if (!atomic_read(&fbi->op_count))
+	if (!atomic_read(&fbi->op_count)) {
 		ret = mmpfb_fence_sync_open(info);
+		if (ret)
+			return ret;
+	}
 
 	atomic_inc(&fbi->op_count);
 
@@ -179,14 +182,18 @@ static int mmpfb_overlay_probe(struct platform_device *pdev)
 		(!strcmp(fbi->path->slave->name, fbi->path->name)))
 		mmpfb_overlay_path_init(fbi);
 
+	/* Overlay IRQ callbacks must never observe an uninitialized work item. */
+	ret = mmpfb_overlay_vsync_notify_init(fbi);
+	if (ret)
+		goto failed_destroy_mutex;
+
 	ret = register_framebuffer(info);
 	if (ret < 0) {
 		dev_err(&pdev->dev, "Failed to register fb: %d\n", ret);
+		mmpfb_vsync_notify_deinit(fbi);
 		ret = -ENXIO;
 		goto failed_destroy_mutex;
 	}
-
-	mmpfb_overlay_vsync_notify_init(fbi);
 
 	dev_info(fbi->dev, "loaded to /dev/fb%d <%s>.\n",
 		info->node, info->fix.id);

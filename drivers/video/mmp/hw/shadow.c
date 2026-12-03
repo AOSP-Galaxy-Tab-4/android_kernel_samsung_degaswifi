@@ -21,6 +21,7 @@
  */
 
 #include <linux/fb.h>
+#include <linux/jiffies.h>
 #include "mmp_ctrl.h"
 #include <video/mmp_trace.h>
 
@@ -136,28 +137,49 @@ static int shadow_set_surface(struct mmp_shadow *shadow,
 int shadow_set_trigger(struct mmp_path *path)
 {
 	unsigned long flags;
+	unsigned long deadline = jiffies + HZ / 20;
+	unsigned long now;
+	long left;
+	int ret = 0;
+	bool irq_held = false;
 
-	if (unlikely(atomic_read(&path->commit))) {
-		while (atomic_read(&path->commit)) {
-			mmp_path_set_irq(path, 1);
-			trace_commit(path, 2);
-			mmp_path_wait_vsync(path);
-			mmp_path_set_irq(path, 0);
-		}
+	for (;;) {
+		/* Serialize both the IRQ acknowledgement and competing producers. */
+		spin_lock_irqsave(&path->commit_lock, flags);
 		if (!atomic_read(&path->commit)) {
-			spin_lock_irqsave(&path->commit_lock, flags);
 			trace_commit(path, 1);
 			atomic_set(&path->commit, 1);
 			spin_unlock_irqrestore(&path->commit_lock, flags);
-		} else
-			BUG_ON(1);
-	} else {
-		spin_lock_irqsave(&path->commit_lock, flags);
-		trace_commit(path, 1);
-		atomic_set(&path->commit, 1);
+			break;
+		}
 		spin_unlock_irqrestore(&path->commit_lock, flags);
+
+		if (!irq_held) {
+			ret = mmp_path_set_irq(path, 1);
+			if (ret < 0)
+				return ret;
+			irq_held = true;
+		}
+		now = jiffies;
+		if (time_after_eq(now, deadline)) {
+			ret = -ETIMEDOUT;
+			break;
+		}
+		trace_commit(path, 2);
+		left = wait_event_interruptible_timeout(path->commit_wait,
+				!atomic_read(&path->commit), deadline - now);
+		if (left <= 0) {
+			ret = left < 0 ? left : -ETIMEDOUT;
+			break;
+		}
+		/* A competing producer may claim the slot before we reacquire it.
+		 * Retry against the same deadline, never fabricate completion.
+		 */
+		ret = 0;
 	}
-	return 0;
+	if (irq_held)
+		mmp_path_set_irq(path, 0);
+	return ret;
 }
 
 struct mmp_shadow_ops shadow_ops = {
@@ -192,4 +214,3 @@ void mmp_shadow_free(struct mmp_shadow *shadow_info)
 	kfree(shadow_info);
 }
 EXPORT_SYMBOL_GPL(mmp_shadow_free);
-

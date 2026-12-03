@@ -558,9 +558,13 @@ static int mmpfb_blank(int blank, struct fb_info *info)
 static int mmpfb_open(struct fb_info *info, int user)
 {
 	struct mmpfb_info *fbi = info->par;
+	int ret;
 
-	if (!atomic_read(&fbi->op_count))
-		mmpfb_fence_sync_open(info);
+	if (!atomic_read(&fbi->op_count)) {
+		ret = mmpfb_fence_sync_open(info);
+		if (ret)
+			return ret;
+	}
 
 	atomic_inc(&fbi->op_count);
 	dev_info(info->dev, "mmpfb open: op_count = %d\n",
@@ -856,14 +860,18 @@ static int mmpfb_probe(struct platform_device *pdev)
 	if (ret < 0)
 		goto failed_free_buff;
 
+	/* Do not publish an openable fb until its IRQ/workqueue state exists. */
+	ret = mmpfb_vsync_notify_init(fbi);
+	if (ret)
+		goto failed_clear_info;
+
 	ret = register_framebuffer(info);
 	if (ret < 0) {
 		dev_err(&pdev->dev, "Failed to register fb: %d\n", ret);
+		mmpfb_vsync_notify_deinit(fbi);
 		ret = -ENXIO;
 		goto failed_clear_info;
 	}
-
-	mmpfb_vsync_notify_init(fbi);
 
 	dev_info(fbi->dev, "loaded to /dev/fb%d <%s>.\n",
 		info->node, info->fix.id);

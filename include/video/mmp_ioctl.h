@@ -124,6 +124,23 @@ struct mmp_surface {
 	int fence_fd;
 };
 
+/*
+ * Explicit Galcore5 donor ABI. Never reinterpret the legacy 0x6d08 payload:
+ * it is 68 bytes, while this payload is 96 bytes. The matched derived gralloc
+ * selects this command explicitly. Only uncompressed, fbdev-owned primary
+ * framebuffer pages are supported on Degas.
+ */
+#define FB_IOCTL_FLIP_GALCORE5		_IO(FB_IOC_MAGIC, 64)
+struct mmp_surface_galcore5 {
+	struct mmp_win win;
+	unsigned int phys[6];
+	unsigned int hdr_addr[3];
+	unsigned int hdr_size[3];
+	unsigned int flag;
+	int fence_fd;
+	int descriptor;
+};
+
 
 struct _sViewPortInfo {
 	unsigned short srcWidth;        /* video source size */
