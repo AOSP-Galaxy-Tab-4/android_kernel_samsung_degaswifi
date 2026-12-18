@@ -27,6 +27,7 @@
 #include <linux/slab.h>
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/gpio.h>
 #include <linux/platform_data/mc96fr116c.h>
 #include <linux/regulator/consumer.h>
 #include "mc96fr116c_fw.h"
@@ -72,6 +73,7 @@
 struct mc96fr116c_data {
 	struct i2c_client		*client;
 	struct mc96fr116c_platform_data	*pdata;
+	struct device			*sec_dev;
 
 	struct mutex			signal_mutex;
 	u8 signal[MAX_SIZE];
@@ -98,7 +100,6 @@ static const u8 SW_RESET_COMMAND[8] = {
 static void irda_wake_en(struct device *dev, bool onoff)
 {
 	struct mc96fr116c_data *data = dev_get_drvdata(dev);
-	struct i2c_client *client = data->client;
 	
 	gpio_set_value(data->pdata->irda_wake_en, onoff);
 }
@@ -254,11 +255,7 @@ static bool mc96fr116c_ensure_user_ir_mode(struct mc96fr116c_data *data)
 				sizeof(INITIAL_USER_IR_MODE_DATA))) {
 		data->dev_id = i2c_buf[4] << BITS_PER_BYTE | i2c_buf[5];
 		data->mode = MC96FR116C_USER_IR_MODE;
-		mc96fr116c_make_idle_state(data);
-		if (!ret)
-			dev_warn(&client->dev, "%s: Can not make idle state.\n",
-					__func__);
-		return true;
+		return mc96fr116c_make_idle_state(data);
 	}
 
 	print_hex_dump_bytes("NOT User IR Mode: ", DUMP_PREFIX_NONE,
@@ -355,28 +352,16 @@ static int mc96fr116c_check_need_fw_update(struct mc96fr116c_data *data)
 					__func__, i2c_buf[2], i2c_buf[3]);
 
 			data->mode = MC96FR116C_USER_IR_MODE;
-			ret = mc96fr116c_reset_sw(data,
-					MC96FR116C_RESET_BOOTLOADER_MODE);
-			if (!ret)
-				return ret;
-
-			if (ret == -EINVAL && !data->pdata->ir_reset(&client->dev))
-				return 0;
-
-			retry_count--;
-			continue;
+			return mc96fr116c_make_idle_state(data) ? 0 : -EIO;
 		}
 		dev_warn(&client->dev, "%s: Retry i2c read %d\n", __func__,
 				retry_count);
 	}
 
 	if (!boot_condition_ok) {
-		if (ret == sizeof(i2c_buf)) {
+		if (ret >= 0) {
 			dev_err(&client->dev, "%s: The start address is NOT 3FFFh\n",
 					__func__);
-			print_hex_dump_bytes("Received data: ",
-					DUMP_PREFIX_NONE,
-					i2c_buf, sizeof(i2c_buf));
 			ret = -EINVAL;
 		}
 		goto error;
@@ -510,7 +495,7 @@ static int mc96fr116c_read_device_id(struct mc96fr116c_data *data)
 	if (ret != MC96FR116C_READ_LENGTH) {
 		dev_err(&client->dev, "%s: i2c communication error %d\n",
 				__func__, ret);
-		return ret;
+		return ret < 0 ? ret : -EIO;
 	}
 
 	if (memcmp(i2c_buf, INITIAL_USER_IR_MODE_DATA,
@@ -538,18 +523,20 @@ static int mc96fr116c_send_signal(struct mc96fr116c_data *data)
 	int retry;
 	int ret;
 	bool send_checksum_ok = false;
-	int sleep_timing;
-	int end_data;
 	int emission_time;
 
 	dev_dbg(&client->dev, "%s: total buf_size: %d\n", __func__, buf_size);
 
+	data->last_send_ok = false;
 	gpio_set_value(data->pdata->irda_led_en, 1);
 
 	mc96fr116c_push_checksum(data);
 
 	for (retry = 2; retry; retry--) {
-		mc96fr116c_wakeup_stop_mode(data);
+		if (!mc96fr116c_wakeup_stop_mode(data)) {
+			ret = -EIO;
+			goto out;
+		}
 		ret = i2c_master_send(client, data->signal, buf_size);
 
 		msleep(MC96FR116C_RETRY_I2C_WRITE_DELAY_MS);
@@ -562,10 +549,10 @@ static int mc96fr116c_send_signal(struct mc96fr116c_data *data)
 					__func__, retry);
 	}
 
-	if (ret < 0) {
-		data->last_send_ok = false;
-
-		return ret;
+	if (ret != buf_size) {
+		if (ret >= 0)
+			ret = -EIO;
+		goto out;
 	}
 
 	for (retry = 10; retry; msleep(1), retry--) {
@@ -577,17 +564,9 @@ static int mc96fr116c_send_signal(struct mc96fr116c_data *data)
 				__func__, retry);
 	}
 
-	end_data = data->signal[data->signal_length - 2] << 8
-		| data->signal[data->signal_length - 1];
-	emission_time = (1000 * (data->ir_sum - end_data)
-			/ (data->carrier_freq))
-		+ 10;
-	sleep_timing = emission_time - 130;
-	if (sleep_timing > 0)
-		msleep(sleep_timing);
-	emission_time = (1000 * (data->ir_sum) / (data->carrier_freq)) + 50;
-	if (emission_time > 0)
-		msleep(emission_time);
+	/* Signal durations are carrier cycles, not microseconds. */
+	emission_time = DIV_ROUND_UP(1000 * data->ir_sum, data->carrier_freq);
+	msleep(emission_time);
 
 	for (retry = 10; retry; msleep(100), retry--) {
 		if (data->pdata->ir_read_ready(&client->dev)) {
@@ -616,6 +595,7 @@ static int mc96fr116c_send_signal(struct mc96fr116c_data *data)
 		ret = -EIO;
 	}
 
+out:
 	gpio_set_value(data->pdata->irda_led_en, 0);
 	data->signal_length = 0;
 	data->carrier_freq = 0;
@@ -632,7 +612,6 @@ static ssize_t mc96fr1196c_ir_send_store(struct device *dev,
 	char *string, *pstring;
 	int signal_length = 2; /* By default, 2 bytes for data length */
 	int ir_sum = 0;
-	int number_freq = 0;
 	int ret;
 
 	if (data->mode != MC96FR116C_USER_IR_MODE) {
@@ -644,8 +623,12 @@ static ssize_t mc96fr1196c_ir_send_store(struct device *dev,
 	if (!mutex_trylock(&data->signal_mutex))
 		return -EBUSY;
 
-	string = (char*)kmalloc(size + 1, GFP_KERNEL);
-	strlcpy(string, buf, size);
+	data->last_send_ok = false;
+	string = kstrndup(buf, size, GFP_KERNEL);
+	if (!string) {
+		ret = -ENOMEM;
+		goto out;
+	}
 	pstring = strim(string);
 
 	while (pstring) {
@@ -656,29 +639,34 @@ static ssize_t mc96fr1196c_ir_send_store(struct device *dev,
 		if (*curr_string == '\0')
 			continue;
 
-		ret = kstrtouint(curr_string, 0, &value);
-
-		if (!value)
-			break;
-
-		if (ret < 0) {
-			dev_err(dev, "Error: Invalid argument. Could not convert.\n");
+		ret = kstrtouint(curr_string, 10, &value);
+		if (ret < 0)
 			goto out;
-		}
+		ret = -EINVAL;
 		if (signal_length == 2) {
+			if (value < 30000 || value > 56000)
+				goto out;
 			data->carrier_freq = value;
 			data->signal[2] = (value >> 16) & 0xFF;
 			data->signal[3] = (value >> 8) & 0xFF;
 			data->signal[4] = value & 0xFF;
 			signal_length += 3;
 		} else {
+			/* Reserve two checksum bytes and cap emission at two seconds. */
+			if (!value || value > 0xffff || signal_length > MAX_SIZE - 4 ||
+			    ir_sum + value > 2 * data->carrier_freq)
+				goto out;
 			ir_sum += value;
 			data->signal[signal_length] = (value >> 8) & 0xFF;
 			data->signal[signal_length + 1] = value & 0xFF;
 			signal_length += 2;
-			number_freq++;
 		}
 	}
+	if (signal_length < 7) {
+		ret = -EINVAL;
+		goto out;
+	}
+	data->ir_sum = ir_sum;
 	data->signal_length = signal_length;
 
 	ret = mc96fr116c_send_signal(data);
@@ -708,9 +696,7 @@ static ssize_t device_id_show(struct device *dev, struct device_attribute *attr,
 {
 	struct mc96fr116c_data *data = dev_get_drvdata(dev);
 
-	mc96fr116c_read_device_id(data);
-
-	return scnprintf(buf, 5, "%04X\n", data->dev_id);
+	return scnprintf(buf, PAGE_SIZE, "%04X\n", data->dev_id);
 }
 static DEVICE_ATTR(device_id, 0444, device_id_show, NULL);
 
@@ -766,24 +752,27 @@ static int mc96fr116c_probe(struct i2c_client *client,
 	pdata->ir_wake_en = irda_wake_en;
 	pdata->ir_read_ready = irda_read_ready;
 
-	if(gpio_request(pdata->irda_wake_en, "IRDA Wakeup EN Pin"))
-		pr_err("%s IRDA Wakeup EN GPIO Request failed\n",__func__);
-	gpio_direction_output(pdata->irda_wake_en, 0);
-	
-	if(gpio_request(pdata->irda_led_en, "irda_led_en"))
-		pr_err("%s IRDA LED EN	GPIO Request failed\n",__func__);
-	gpio_direction_output(pdata->irda_led_en, 0);
-
-	if(gpio_request(pdata->irda_rst_gpio, "irda_rst_gpio"))
-		pr_err("%s IRDA RST  GPIO Request failed\n",__func__);
-	gpio_direction_output(pdata->irda_rst_gpio, 1);
-	
-	if(gpio_request(pdata->irda_irq_gpio, "ira_irq"))
-		pr_err("%s IRDA IRQ GPIO Request failed\n", __func__);
-	gpio_direction_input(pdata->irda_irq_gpio);
-
 	if (!i2c_check_functionality(adapter, I2C_FUNC_I2C))
 		return -EIO;
+	if (IS_ERR_OR_NULL(sec_class))
+		return -ENODEV;
+
+	ret = devm_gpio_request_one(&client->dev, pdata->irda_wake_en,
+				    GPIOF_OUT_INIT_LOW, "irda_wake");
+	if (ret)
+		return ret;
+	ret = devm_gpio_request_one(&client->dev, pdata->irda_led_en,
+				    GPIOF_OUT_INIT_LOW, "irda_led_en");
+	if (ret)
+		return ret;
+	ret = devm_gpio_request_one(&client->dev, pdata->irda_rst_gpio,
+				    GPIOF_OUT_INIT_HIGH, "irda_rst");
+	if (ret)
+		return ret;
+	ret = devm_gpio_request_one(&client->dev, pdata->irda_irq_gpio,
+				    GPIOF_IN, "irda_irq");
+	if (ret)
+		return ret;
 
 	data = kzalloc(sizeof(struct mc96fr116c_data), GFP_KERNEL);
 	if (NULL == data) {
@@ -821,7 +810,8 @@ static int mc96fr116c_probe(struct i2c_client *client,
 	msleep(53);
 
 	ret = mc96fr116c_check_need_fw_update(data);
-	if (ret) {
+	/* Never rewrite the controller on a missing or mismatched Degas part. */
+	if (ret && !IS_ENABLED(CONFIG_MACH_DEGAS)) {
 		pr_info("%s: Need to update the firmware!", __func__);
 		ret = mc96fr116c_update_fw(data);
 	}
@@ -837,7 +827,9 @@ static int mc96fr116c_probe(struct i2c_client *client,
 		}
 	}
 
-	mc96fr116c_read_device_id(data);
+	ret = mc96fr116c_read_device_id(data);
+	if (ret)
+		goto err_remove_clientdata;
 
 	if (data->dev_id !=
 			(INITIAL_USER_IR_MODE_DATA[4] << BITS_PER_BYTE |
@@ -854,20 +846,20 @@ static int mc96fr116c_probe(struct i2c_client *client,
 
 	mc96fr116c_dev = device_create(sec_class, NULL, 0, data, "sec_ir");
 
-	if (IS_ERR(mc96fr116c_dev))
-		dev_err(&client->dev, "Failed to create mc96fr116c_dev device\n");
-
-	if (device_create_file(mc96fr116c_dev, &dev_attr_ir_send) < 0)
-		dev_err(&client->dev, "Failed to create device file(%s)!\n",
-				dev_attr_ir_send.attr.name);
-
-	if (device_create_file(mc96fr116c_dev, &dev_attr_ir_send_result) < 0)
-		dev_err(&client->dev, "Failed to create device file(%s)!\n",
-				dev_attr_ir_send.attr.name);
-
-	if (device_create_file(mc96fr116c_dev, &dev_attr_device_id) < 0)
-		dev_err(&client->dev, "Failed to create device file(%s)!\n",
-				dev_attr_device_id.attr.name);
+	if (IS_ERR(mc96fr116c_dev)) {
+		ret = PTR_ERR(mc96fr116c_dev);
+		goto err_remove_clientdata;
+	}
+	data->sec_dev = mc96fr116c_dev;
+	ret = device_create_file(mc96fr116c_dev, &dev_attr_device_id);
+	if (!ret)
+		ret = device_create_file(mc96fr116c_dev, &dev_attr_ir_send_result);
+	if (!ret)
+		ret = device_create_file(mc96fr116c_dev, &dev_attr_ir_send);
+	if (ret) {
+		device_unregister(mc96fr116c_dev);
+		goto err_remove_clientdata;
+	}
 
 	return 0;
 
@@ -910,6 +902,7 @@ static int mc96fr116c_remove(struct i2c_client *client)
 {
 	struct mc96fr116c_data *data = i2c_get_clientdata(client);
 
+	device_unregister(data->sec_dev);
 	mutex_destroy(&data->signal_mutex);
 	i2c_set_clientdata(client, NULL);
 	kfree(data);
@@ -932,9 +925,9 @@ MODULE_DEVICE_TABLE(of, mc96_i2c_match_table);
 static struct i2c_driver mc96_i2c_driver = {
 	.driver = {
 		.name = "mc96fr116c",
+		.of_match_table = mc96_i2c_match_table,
 #if defined(CONFIG_PM)
 		.pm	= &mc96fr116c_pm_ops,
-		.of_match_table = mc96_i2c_match_table,
 #endif
 	},
 	.probe = mc96fr116c_probe,
