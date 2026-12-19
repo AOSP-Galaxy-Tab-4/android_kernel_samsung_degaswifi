@@ -34,12 +34,6 @@
 #include <linux/uprobes.h>
 #include <linux/rbtree_augmented.h>
 #include <linux/sched/sysctl.h>
-
-/* ASLR control for Android 8.1 init (32-bit ARM, 3.10) */
-int mmap_rnd_bits_min = 8;
-int mmap_rnd_bits_max = 16;
-int mmap_rnd_bits __read_mostly = 16;
-
 #include <linux/notifier.h>
 #include <linux/memory.h>
 
