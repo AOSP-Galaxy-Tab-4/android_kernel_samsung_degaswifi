@@ -34,11 +34,6 @@
 #include <linux/uprobes.h>
 #include <linux/rbtree_augmented.h>
 #include <linux/sched/sysctl.h>
-
-/* Android 8.1 init expects mmap_rnd_bits sysctls (arm 3.10 bringup) */
-int mmap_rnd_bits __read_mostly = 16;
-int mmap_rnd_compat_bits __read_mostly = 8;
-
 #include <linux/notifier.h>
 #include <linux/memory.h>
 
