@@ -36,6 +36,10 @@ extern int page_cluster;
 
 #ifdef CONFIG_SYSCTL
 extern int sysctl_legacy_va_layout;
+extern int mmap_rnd_bits_min;
+extern int mmap_rnd_bits_max;
+extern int mmap_rnd_bits __read_mostly;
+
 #else
 #define sysctl_legacy_va_layout 0
 #endif
