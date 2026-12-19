@@ -36,6 +36,9 @@ extern int page_cluster;
 
 #ifdef CONFIG_SYSCTL
 extern int sysctl_legacy_va_layout;
+extern int mmap_rnd_bits;
+extern int mmap_rnd_compat_bits;
+
 #else
 #define sysctl_legacy_va_layout 0
 #endif
