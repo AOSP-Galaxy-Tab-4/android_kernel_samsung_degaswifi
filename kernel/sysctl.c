@@ -141,11 +141,6 @@ static int ten_thousand = 10000;
 /* this is needed for the proc_doulongvec_minmax of vm_dirty_bytes */
 static unsigned long dirty_bytes_min = 2 * PAGE_SIZE;
 
-/* Android 8.1 init expects these sysctls on 32-bit ARM */
-static int mmap_rnd_bits = 16;
-static int mmap_rnd_compat_bits = 8;
-
-
 /* this is needed for the proc_dointvec_minmax for [fs_]overflow UID and GID */
 static int maxolduid = 65535;
 static int minolduid;
@@ -1399,20 +1394,6 @@ static struct ctl_table vm_table[] = {
 	},
 #endif
 #ifdef CONFIG_MMU
-	{
-		.procname	= "mmap_rnd_bits",
-		.data		= &mmap_rnd_bits,
-		.maxlen		= sizeof(mmap_rnd_bits),
-		.mode		= 0600,
-		.proc_handler	= proc_dointvec,
-	},
-	{
-		.procname	= "mmap_rnd_compat_bits",
-		.data		= &mmap_rnd_compat_bits,
-		.maxlen		= sizeof(mmap_rnd_compat_bits),
-		.mode		= 0600,
-		.proc_handler	= proc_dointvec,
-	},
 	{
 		.procname	= "mmap_min_addr",
 		.data		= &dac_mmap_min_addr,
