@@ -33,6 +33,8 @@ enum {
 	Opt_derive,
 	Opt_lower_fs,
 	Opt_reserved_mb,
+	Opt_derive_gid,
+	Opt_default_normal,
 	Opt_err,
 };
 
@@ -45,6 +47,8 @@ static const match_table_t sdcardfs_tokens = {
 	{Opt_derive, "derive=%s"},
 	{Opt_lower_fs, "lower_fs=%s"},
 	{Opt_reserved_mb, "reserved_mb=%u"},
+	{Opt_derive_gid, "derive_gid"},
+	{Opt_default_normal, "default_normal"},
 	{Opt_err, NULL}
 };
 
@@ -134,6 +138,10 @@ static int parse_options(struct super_block *sb, char *options, int silent,
 			if (match_int(&args[0], &option))
 				return 0;
 			opts->reserved_mb = option;
+			break;
+		case Opt_derive_gid:
+		case Opt_default_normal:
+			/* Accepted for Pie sdcardd compatibility; keep existing behavior. */
 			break;
 		/* unknown option */
 		default:
